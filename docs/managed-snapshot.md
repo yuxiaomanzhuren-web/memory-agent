@@ -43,13 +43,15 @@ Get-Content -Raw -Encoding UTF8 ./request.json | python -X utf8 -m memory_core.m
 
 退出码 0 的回执含 `status`、`record_count`、`byte_count` 和整文件 `sha256`。退出码 1 的回执含 `status`、`reason` 和零条已提交记录。可将脱敏回执就地登记为验收证据。隔离区文件的前 N 行保留原始字节，包括时间和来源字段，最后一行登记完整来源及测试 scope、数据区、原文区段 SHA-256 和按行排列的索引来源标签。隔离回放应从同一文件读取这 N 行并检查尾部绑定与哈希。
 
+索引与原文的来源字段须逐项一致，并符合现有角色与依据档位规则。来源失配、发现擦除标记或索引库仍有未完成擦除时，整批拒绝。
+
 所有原文及绑定信息随副本留存于已登记数据区。对同一清单重试时，现有文件经整文件哈希核对后一致即返回原回执。任何不同内容都会返回冲突并保留现有文件。发布前的进程退出由操作系统清理临时写入。
 
 ## 合成验收
 
-使用项目测试依赖，在仓库根目录运行。测试自行创建来源索引、归档、凭据和登记，并使用独立临时区。
+安装项目运行依赖后，从仓库根目录进入 `memory-core` 运行。测试自行创建来源索引、归档、凭据和登记，并使用独立临时区。
 
 ```powershell
-$env:PYTHONPATH = (Resolve-Path memory-core).Path
-python -m pytest -q memory-core/tests/test_managed_snapshot.py
+Set-Location memory-core
+python -m unittest discover -s tests -p "test_managed_snapshot.py" -v
 ```

@@ -14,7 +14,9 @@ import sys
 from uuid import uuid4
 
 from .memory_evidence import RETIRED_RAW, _decode_line, _timestamp, raw_session, scope_from, scope_key
+from .rawlog import valid_speaker
 from .scope_auth import ScopeError, authorize
+from .source_provenance import FIELDS, normalize, suppress_trace
 
 
 AREA = "production_snapshot_copy"
@@ -94,6 +96,7 @@ def _registered_area(request, registry):
     return root, _local_path(root / relative, directory=True)
 
 
+@contextmanager
 def _index_rows(index, request):
     # A read-only SQLite connection can still create WAL sidecars on a writable
     # directory. Reject a WAL index without its registered source-side files.
@@ -113,6 +116,16 @@ def _index_rows(index, request):
     with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
+        # Match Store's offline purge barrier and keep the read transaction
+        # open through publication so the offline purge cannot take its exclusive lock.
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_delete_log'"
+        ).fetchone() and conn.execute(
+            """SELECT 1 FROM memory_delete_log AS d WHERE d.mode='purge_pending'
+               AND d.id=(SELECT MAX(x.id) FROM memory_delete_log AS x WHERE x.memory_id=d.memory_id)
+               LIMIT 1"""
+        ).fetchone():
+            raise SnapshotError("purge_pending")
         rows = []
         for rid in request["raw_ids"]:
             row = conn.execute(
@@ -125,7 +138,7 @@ def _index_rows(index, request):
             if row is None:
                 raise SnapshotError("record_unavailable")
             rows.append(row)
-        return rows
+        yield rows
 
 
 def _read_record(root, row, session):
@@ -145,9 +158,22 @@ def _read_record(root, row, session):
     try:
         record = _decode_line(blob)
         tags = json.loads(row["source_tags"])
-        if (record["id"] != row["raw_id"] or record["s"] != session or record["r"] != row["role"]
-                or _timestamp(record["ts"]) != _timestamp(row["ts"]) or not isinstance(tags, dict)):
+        role = record["r"]
+        if (record["id"] != row["raw_id"] or record["s"] != session or role != row["role"]
+                or not valid_speaker(role) or (role.startswith("other:") and not session.startswith("agent:"))
+                or _timestamp(record["ts"]) != _timestamp(row["ts"])):
             raise ValueError
+        embedded = {key: record[key] for key in FIELDS if key in record}
+        if ("redacted" in record or not isinstance(tags, dict) or tags != embedded
+                or any(not isinstance(value, str) for value in tags.values())):
+            raise ValueError
+        # Only existing labels may be exported. Equal empty tags are legacy
+        # records, and normalization must never rewrite exported labels.
+        if tags:
+            bound = {"send_role": role, **tags}
+            with suppress_trace():
+                if normalize({**bound, "r": role}) != bound:
+                    raise ValueError
     except (ValueError, TypeError, OverflowError):
         raise SnapshotError("record_invalid") from None
     return blob, tags
@@ -235,8 +261,8 @@ def export(data, registry, credential):
         _inspect(area / COPY_NAME)
     except FileNotFoundError:
         pass
-    rows = _index_rows(index, request)
-    return _publish(area, archive, rows, request)
+    with _index_rows(index, request) as rows:
+        return _publish(area, archive, rows, request)
 
 
 def main():
